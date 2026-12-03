@@ -2804,7 +2804,10 @@ int main(int argc, char** argv) {
             slot->frame_index       = processed++;
             pad_model_frame(&slot->source_frame, slot->denoise_model.packed);
             // The encoder's PD window excludes the terminal next picture.
-            const int have_next = next_status && future_status && opt.svt_ra_gop_size != 1;
+            const int next_index  = slot->frame_index + 1;
+            const int next_is_cut = opt.keyframe_count &&
+                bsearch(&next_index, opt.keyframes, opt.keyframe_count, sizeof(*opt.keyframes), compare_ints);
+            const int have_next = next_status && future_status && opt.svt_ra_gop_size != 1 && !next_is_cut;
             if (have_next) {
                 pad_model_frame(&lookahead, slot->denoise_model.packed);
             }
