@@ -135,9 +135,13 @@ jobs:
       # -----------------------------------------------------------------------
       # PGO Training Video Setup (Optimized builds only)
       # -----------------------------------------------------------------------
-      - name: Setup FFmpeg for PGO video
-        if: matrix.config.mode == 'optimized'
+      - name: Setup FFmpeg for PGO video (Windows & Linux)
+        if: matrix.config.mode == 'optimized' && matrix.config.platform != 'macos'
         uses: AnimMouse/setup-ffmpeg@v1
+
+      - name: Setup FFmpeg for PGO video (macOS)
+        if: matrix.config.mode == 'optimized' && matrix.config.platform == 'macos'
+        run: brew install ffmpeg
 
       - name: Checkout PGO training clip (FoodMarket2)
         if: matrix.config.mode == 'optimized'

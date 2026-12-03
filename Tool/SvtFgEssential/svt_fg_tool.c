@@ -69,7 +69,7 @@
 #include "film_grain_seeds.h"
 #include "pic_buffer_desc.h"
 
-#define FG_TOOL_VERSION "1.0.0"
+#define FG_TOOL_VERSION "1.1.0"
 #define FG_TOOL_MAX_LINE 4096
 #define FG_PROGRESS_INTERVAL_MS 500
 #define FG_STDIN_PATH "-"

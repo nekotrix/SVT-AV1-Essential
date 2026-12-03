@@ -257,7 +257,7 @@ if(NOT res AND out)
 
     if(preferred_head_tag)
         select_preferred_tag("v${PROJECT_VERSION}" "${preferred_head_tag}" project_version_preferred)
-        if(VERSION_TAG)
+        if(VERSION_TAG STREQUAL "-pre")
             append_git_hash("${PACKAGE_VERSION_STRING}" PACKAGE_VERSION_STRING)
         endif()
         configure_version()
@@ -322,7 +322,7 @@ endif()
 
 extract_describe_tag("${describe_output}" describe_tag)
 select_preferred_tag("v${PROJECT_VERSION}" "${describe_tag}" project_version_preferred)
-if(VERSION_TAG)
+if(VERSION_TAG STREQUAL "-pre")
     append_git_hash("${PACKAGE_VERSION_STRING}" PACKAGE_VERSION_STRING)
 endif()
 
