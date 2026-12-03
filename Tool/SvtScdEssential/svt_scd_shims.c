@@ -219,6 +219,26 @@ EbErrorType svt_release_object(EbObjectWrapper* object_ptr) {
     return EB_ErrorNone;
 }
 
+void svt_sad_loop_16xh_sea_c(const uint8_t* src, uint32_t src_stride, const uint8_t* ref, uint32_t ref_stride,
+                             uint32_t height, const uint16_t* sea, uint32_t sea_bl, uint64_t* best_sad,
+                             int16_t* x_search_center, int16_t* y_search_center, uint32_t src_stride_raw,
+                             uint8_t skip_search_line, int16_t search_area_width, int16_t search_area_height) {
+    (void)src;
+    (void)src_stride;
+    (void)ref;
+    (void)ref_stride;
+    (void)height;
+    (void)sea;
+    (void)sea_bl;
+    (void)best_sad;
+    (void)x_search_center;
+    (void)y_search_center;
+    (void)src_stride_raw;
+    (void)skip_search_line;
+    (void)search_area_width;
+    (void)search_area_height;
+}
+
 EbFifo* svt_system_resource_get_consumer_fifo(const EbSystemResource* resource_ptr, uint32_t index) {
     (void)resource_ptr;
     (void)index;
@@ -236,6 +256,7 @@ void svt_scd_setup_rtcd(void) {
     svt_memset                   = svt_memset_c;
     svt_initialize_buffer_32bits = svt_initialize_buffer_32bits_c;
     downsample_2d                = svt_aom_downsample_2d_c;
+    svt_sad_loop_16xh_sea        = svt_sad_loop_16xh_sea_c;
 #if defined(SVT_SCD_USE_AVX2)
     const int flags = x86_simd_caps();
     if (flags & HAS_AVX2) {
