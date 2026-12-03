@@ -44,17 +44,19 @@ struct SvtFgaContext {
     double*            variance;
     double*            scratch;
     FgaMotion*         motion[2];
-    AomFlatBlockFinder finder;
     AomNoiseModel      model;
     AomFilmGrain       last_grain;
     double             last_variance;
     int                failures;
+    int                variance_jump_pending;
+    int                awaiting_estimate;
     uint16_t*          input[3];
     uint16_t*          future[3];
     uint16_t*          previous[3];
     uint16_t*          denoised[3];
     double             noise_std[3];
     int                have_previous;
+    int                have_prev_frame;
     int                until_analysis;
     int                denoise;
     int                denoised_ready;
@@ -101,7 +103,6 @@ SvtFgaContext* svt_aom_fga_create(int width, int height, int bit_depth) {
     }
     const AomNoiseModelParams params = {AOM_NOISE_SHAPE_SQUARE, 3, bit_depth, 1};
     if (!ctx->flat || !ctx->luma_bin || !ctx->variance || !ctx->scratch ||
-        !svt_aom_flat_block_finder_init(&ctx->finder, FGA_BLOCK_SIZE, bit_depth, 1) ||
         !svt_aom_noise_model_init(&ctx->model, params)) {
         goto fail;
     }
@@ -129,22 +130,133 @@ void svt_aom_fga_free(SvtFgaContext* ctx) {
     free(ctx->luma_bin);
     free(ctx->variance);
     free(ctx->scratch);
-    svt_aom_flat_block_finder_free(&ctx->finder);
     svt_aom_noise_model_free(&ctx->model);
     free(ctx);
 }
 
 static void downsample(const SvtFgaFrame* frame, uint16_t* dst, int stride) {
-    for (int y = 0; y < frame->height; y += 4) {
+    const int       w4  = frame->width & ~3;
+    const int       h4  = frame->height & ~3;
+    const uint16_t* src = frame->plane[0];
+    const int       ss  = frame->stride[0];
+    for (int y = 0; y < h4; y += 4) {
+        const uint16_t* r0  = src + y * ss;
+        const uint16_t* r1  = r0 + ss;
+        const uint16_t* r2  = r1 + ss;
+        const uint16_t* r3  = r2 + ss;
+        uint16_t*       out = dst + (y >> 2) * stride;
+        for (int x = 0; x < w4; x += 4) {
+            const int sum = r0[x] + r0[x + 1] + r0[x + 2] + r0[x + 3] + r1[x] + r1[x + 1] + r1[x + 2] + r1[x + 3] +
+                r2[x] + r2[x + 1] + r2[x + 2] + r2[x + 3] + r3[x] + r3[x + 1] + r3[x + 2] + r3[x + 3];
+            out[x >> 2] = (uint16_t)((sum + 8) >> 4);
+        }
+        if (w4 < frame->width) {
+            int sum = 0, count = 0;
+            for (int dy = y; dy < y + 4; ++dy) {
+                for (int dx = w4; dx < frame->width; ++dx) {
+                    sum += src[dy * ss + dx];
+                    ++count;
+                }
+            }
+            out[w4 >> 2] = (uint16_t)((sum + count / 2) / count);
+        }
+    }
+    for (int y = h4; y < frame->height; y += 4) {
         for (int x = 0; x < frame->width; x += 4) {
             int sum = 0, count = 0;
             for (int dy = y; dy < AOMMIN(y + 4, frame->height); ++dy) {
                 for (int dx = x; dx < AOMMIN(x + 4, frame->width); ++dx) {
-                    sum += frame->plane[0][dy * frame->stride[0] + dx];
+                    sum += src[dy * ss + dx];
                     ++count;
                 }
             }
-            dst[(y / 4) * stride + x / 4] = (sum + count / 2) / count;
+            dst[(y >> 2) * stride + (x >> 2)] = (uint16_t)((sum + count / 2) / count);
+        }
+    }
+}
+
+static int read_luma_sample(const EbPictureBufferDesc* pic, int bit_depth, int x, int y) {
+    int value = pic->buffer[0][y * pic->stride[0] + x];
+    if (bit_depth > 8) {
+        value = (value << 2) |
+            ((pic->buffer_bit_inc[0][y * (pic->stride_bit_inc[0] >> 2) + (x >> 2)] >> (6 - 2 * (x & 3))) & 3);
+    }
+    return value;
+}
+
+static void downsample_picture(const SvtFgaContext* ctx, const EbPictureBufferDesc* pic, uint16_t* dst) {
+    const int      w4  = ctx->width & ~3;
+    const int      h4  = ctx->height & ~3;
+    const int      ss  = pic->stride[0];
+    const uint8_t* src = pic->buffer[0];
+    if (ctx->bit_depth == 8) {
+        for (int y = 0; y < h4; y += 4) {
+            const uint8_t* r0  = src + y * ss;
+            const uint8_t* r1  = r0 + ss;
+            const uint8_t* r2  = r1 + ss;
+            const uint8_t* r3  = r2 + ss;
+            uint16_t*      out = dst + (y >> 2) * ctx->coarse_w;
+            for (int x = 0; x < w4; x += 4) {
+                const int sum = r0[x] + r0[x + 1] + r0[x + 2] + r0[x + 3] + r1[x] + r1[x + 1] + r1[x + 2] + r1[x + 3] +
+                    r2[x] + r2[x + 1] + r2[x + 2] + r2[x + 3] + r3[x] + r3[x + 1] + r3[x + 2] + r3[x + 3];
+                out[x >> 2] = (uint16_t)((sum + 8) >> 4);
+            }
+            if (w4 < ctx->width) {
+                int sum = 0, count = 0;
+                for (int dy = y; dy < y + 4; ++dy) {
+                    for (int dx = w4; dx < ctx->width; ++dx) {
+                        sum += src[dy * ss + dx];
+                        ++count;
+                    }
+                }
+                out[w4 >> 2] = (uint16_t)((sum + count / 2) / count);
+            }
+        }
+    } else {
+        const uint8_t* inc        = pic->buffer_bit_inc[0];
+        const int      inc_stride = pic->stride_bit_inc[0] >> 2;
+        for (int y = 0; y < h4; y += 4) {
+            const uint8_t* r0  = src + y * ss;
+            const uint8_t* r1  = r0 + ss;
+            const uint8_t* r2  = r1 + ss;
+            const uint8_t* r3  = r2 + ss;
+            const uint8_t* i0  = inc + y * inc_stride;
+            const uint8_t* i1  = i0 + inc_stride;
+            const uint8_t* i2  = i1 + inc_stride;
+            const uint8_t* i3  = i2 + inc_stride;
+            uint16_t*      out = dst + (y >> 2) * ctx->coarse_w;
+            for (int x = 0; x < w4; x += 4) {
+                const int cx = x >> 2;
+                const int hi = r0[x] + r0[x + 1] + r0[x + 2] + r0[x + 3] + r1[x] + r1[x + 1] + r1[x + 2] + r1[x + 3] +
+                    r2[x] + r2[x + 1] + r2[x + 2] + r2[x + 3] + r3[x] + r3[x + 1] + r3[x + 2] + r3[x + 3];
+                const uint8_t b0 = i0[cx], b1 = i1[cx], b2 = i2[cx], b3 = i3[cx];
+                const int     lo = ((b0 >> 6) & 3) + ((b0 >> 4) & 3) + ((b0 >> 2) & 3) + (b0 & 3) + ((b1 >> 6) & 3) +
+                    ((b1 >> 4) & 3) + ((b1 >> 2) & 3) + (b1 & 3) + ((b2 >> 6) & 3) + ((b2 >> 4) & 3) + ((b2 >> 2) & 3) +
+                    (b2 & 3) + ((b3 >> 6) & 3) + ((b3 >> 4) & 3) + ((b3 >> 2) & 3) + (b3 & 3);
+                out[cx] = (uint16_t)((((hi << 2) + lo) + 8) >> 4);
+            }
+            if (w4 < ctx->width) {
+                int sum = 0, count = 0;
+                for (int dy = y; dy < y + 4; ++dy) {
+                    for (int dx = w4; dx < ctx->width; ++dx) {
+                        sum += read_luma_sample(pic, ctx->bit_depth, dx, dy);
+                        ++count;
+                    }
+                }
+                out[w4 >> 2] = (uint16_t)((sum + count / 2) / count);
+            }
+        }
+    }
+    for (int y = h4; y < ctx->height; y += 4) {
+        for (int x = 0; x < ctx->width; x += 4) {
+            int sum = 0, count = 0;
+            for (int dy = y; dy < AOMMIN(y + 4, ctx->height); ++dy) {
+                for (int dx = x; dx < AOMMIN(x + 4, ctx->width); ++dx) {
+                    sum += read_luma_sample(pic, ctx->bit_depth, dx, dy);
+                    ++count;
+                }
+            }
+            dst[(y >> 2) * ctx->coarse_w + (x >> 2)] = (uint16_t)((sum + count / 2) / count);
         }
     }
 }
@@ -251,18 +363,175 @@ static double find_motion(SvtFgaContext* ctx, const SvtFgaFrame* source, const S
     return count ? sad_sum / count / (1 << (ctx->bit_depth - 8)) : 0;
 }
 
+// Exclude uniform near-black letterbox/pillarbox margins so static bars do not skew cut detection.
+static void find_coarse_bounds(const SvtFgaContext* ctx, int ref_index, int* x0_out, int* y0_out, int* x1_out,
+                               int* y1_out) {
+    const int       cw      = ctx->coarse_w;
+    const int       ch      = ctx->coarse_h;
+    const int       s8      = 1 << (ctx->bit_depth - 8);
+    const uint16_t  dark_hi = (uint16_t)(22 * s8);
+    const uint16_t  span_hi = (uint16_t)(2 * s8);
+    const uint16_t* a       = ctx->coarse[0];
+    const uint16_t* b       = ctx->coarse[ref_index + 1];
+
+    int y0 = 0, y1 = ch, x0 = 0, x1 = cw;
+    while (y0 < y1) {
+        uint16_t  min_a = UINT16_MAX, max_a = 0, min_b = UINT16_MAX, max_b = 0;
+        const int off = y0 * cw;
+        for (int x = 0; x < cw; ++x) {
+            const uint16_t va = a[off + x], vb = b[off + x];
+            if (va < min_a) {
+                min_a = va;
+            }
+            if (va > max_a) {
+                max_a = va;
+            }
+            if (vb < min_b) {
+                min_b = vb;
+            }
+            if (vb > max_b) {
+                max_b = vb;
+            }
+        }
+        if (max_a <= dark_hi && max_b <= dark_hi && (max_a - min_a) <= span_hi && (max_b - min_b) <= span_hi) {
+            ++y0;
+        } else {
+            break;
+        }
+    }
+    while (y1 > y0) {
+        uint16_t  min_a = UINT16_MAX, max_a = 0, min_b = UINT16_MAX, max_b = 0;
+        const int off = (y1 - 1) * cw;
+        for (int x = 0; x < cw; ++x) {
+            const uint16_t va = a[off + x], vb = b[off + x];
+            if (va < min_a) {
+                min_a = va;
+            }
+            if (va > max_a) {
+                max_a = va;
+            }
+            if (vb < min_b) {
+                min_b = vb;
+            }
+            if (vb > max_b) {
+                max_b = vb;
+            }
+        }
+        if (max_a <= dark_hi && max_b <= dark_hi && (max_a - min_a) <= span_hi && (max_b - min_b) <= span_hi) {
+            --y1;
+        } else {
+            break;
+        }
+    }
+    while (x0 < x1) {
+        uint16_t min_a = UINT16_MAX, max_a = 0, min_b = UINT16_MAX, max_b = 0;
+        for (int y = y0; y < y1; ++y) {
+            const uint16_t va = a[y * cw + x0], vb = b[y * cw + x0];
+            if (va < min_a) {
+                min_a = va;
+            }
+            if (va > max_a) {
+                max_a = va;
+            }
+            if (vb < min_b) {
+                min_b = vb;
+            }
+            if (vb > max_b) {
+                max_b = vb;
+            }
+        }
+        if (max_a <= dark_hi && max_b <= dark_hi && (max_a - min_a) <= span_hi && (max_b - min_b) <= span_hi) {
+            ++x0;
+        } else {
+            break;
+        }
+    }
+    while (x1 > x0) {
+        uint16_t min_a = UINT16_MAX, max_a = 0, min_b = UINT16_MAX, max_b = 0;
+        for (int y = y0; y < y1; ++y) {
+            const uint16_t va = a[y * cw + x1 - 1], vb = b[y * cw + x1 - 1];
+            if (va < min_a) {
+                min_a = va;
+            }
+            if (va > max_a) {
+                max_a = va;
+            }
+            if (vb < min_b) {
+                min_b = vb;
+            }
+            if (vb > max_b) {
+                max_b = vb;
+            }
+        }
+        if (max_a <= dark_hi && max_b <= dark_hi && (max_a - min_a) <= span_hi && (max_b - min_b) <= span_hi) {
+            --x1;
+        } else {
+            break;
+        }
+    }
+    if (x1 - x0 < 8 || y1 - y0 < 8) {
+        x0 = 0;
+        y0 = 0;
+        x1 = cw;
+        y1 = ch;
+    }
+    *x0_out = x0;
+    *y0_out = y0;
+    *x1_out = x1;
+    *y1_out = y1;
+}
+
 static double histogram_distance(const SvtFgaContext* ctx, int ref_index) {
     int       hist[2][32] = {{0}};
-    const int count       = ctx->coarse_w * ctx->coarse_h;
-    for (int i = 0; i < count; ++i) {
-        ++hist[0][ctx->coarse[0][i] >> (ctx->bit_depth - 5)];
-        ++hist[1][ctx->coarse[ref_index + 1][i] >> (ctx->bit_depth - 5)];
+    int       x0, y0, x1, y1;
+    find_coarse_bounds(ctx, ref_index, &x0, &y0, &x1, &y1);
+    const int cw    = ctx->coarse_w;
+    const int count = (x1 - x0) * (y1 - y0);
+    for (int y = y0; y < y1; ++y) {
+        const int off = y * cw;
+        for (int x = x0; x < x1; ++x) {
+            ++hist[0][ctx->coarse[0][off + x] >> (ctx->bit_depth - 5)];
+            ++hist[1][ctx->coarse[ref_index + 1][off + x] >> (ctx->bit_depth - 5)];
+        }
     }
     double distance = 0;
     for (int i = 0; i < 32; ++i) {
         distance += abs(hist[0][i] - hist[1][i]);
     }
     return distance / count;
+}
+
+static double coarse_correlation(const SvtFgaContext* ctx, int ref_index) {
+    int x0, y0, x1, y1;
+    find_coarse_bounds(ctx, ref_index, &x0, &y0, &x1, &y1);
+    const int    cw    = ctx->coarse_w;
+    const int    count = (x1 - x0) * (y1 - y0);
+    const double s8_sq = (double)(1 << (2 * (ctx->bit_depth - 8)));
+    double       sum_a = 0, sum_b = 0, sum_a2 = 0, sum_b2 = 0, sum_ab = 0;
+    for (int y = y0; y < y1; ++y) {
+        const int off = y * cw;
+        for (int x = x0; x < x1; ++x) {
+            const double a = ctx->coarse[0][off + x];
+            const double b = ctx->coarse[ref_index + 1][off + x];
+            sum_a += a;
+            sum_b += b;
+            sum_a2 += a * a;
+            sum_b2 += b * b;
+            sum_ab += a * b;
+        }
+    }
+    const double mean_a = sum_a / count;
+    const double mean_b = sum_b / count;
+    const double va     = sum_a2 / count - mean_a * mean_a;
+    const double vb     = sum_b2 / count - mean_b * mean_b;
+    if (va <= 1e-6 * s8_sq || vb <= 1e-6 * s8_sq) {
+        return 0.0;
+    }
+    return (sum_ab / count - mean_a * mean_b) / sqrt(va * vb);
+}
+
+static int is_scene_cut(const SvtFgaContext* ctx, int ref_index) {
+    return histogram_distance(ctx, ref_index) > 0.5 && coarse_correlation(ctx, ref_index) < 0.70;
 }
 
 static int compare_double(const void* a, const void* b) {
@@ -285,8 +554,13 @@ static int reset_model(SvtFgaContext* ctx) {
     const AomNoiseModelParams params = {AOM_NOISE_SHAPE_SQUARE, 3, ctx->bit_depth, 1};
     svt_aom_noise_model_free(&ctx->model);
     memset(&ctx->last_grain, 0, sizeof(ctx->last_grain));
-    ctx->last_variance = 0;
-    ctx->failures      = 0;
+    ctx->last_variance         = 0;
+    ctx->failures              = 0;
+    ctx->variance_jump_pending = 0;
+    ctx->awaiting_estimate     = 0;
+    ctx->noise_std[0]          = 0;
+    ctx->noise_std[1]          = 0;
+    ctx->noise_std[2]          = 0;
     return svt_aom_noise_model_init(&ctx->model, params);
 }
 
@@ -303,59 +577,192 @@ static int valid_frame(const SvtFgaContext* ctx, const SvtFgaFrame* frame, int p
     return 1;
 }
 
-static int spatial_residual(SvtFgaContext* ctx, const SvtFgaFrame* source) {
-    double             plane[32 * 32], block[32 * 32];
-    AomFlatBlockFinder chroma = {0};
-    if (!svt_aom_flat_block_finder_init(&chroma, 16, ctx->bit_depth, 1)) {
+typedef struct FgaBlockMetrics {
+    double mean, var, hp_var, low_var, m4, trace, e1, e2;
+} FgaBlockMetrics;
+
+static void detrend_u16_block(const uint16_t* plane, int stride, int x0, int y0, int w, int h, double* d,
+                              double* mean_out) {
+    int64_t sum = 0, sx = 0, sy = 0;
+    for (int y = 0; y < h; ++y) {
+        const uint16_t* row     = plane + (y0 + y) * stride + x0;
+        int64_t         row_sum = 0, row_sx = 0;
+        for (int x = 0; x < w; ++x) {
+            const int64_t raw = row[x];
+            row_sum += raw;
+            row_sx += (int64_t)(2 * x - w + 1) * raw;
+        }
+        sum += row_sum;
+        sx += row_sx;
+        sy += (int64_t)(2 * y - h + 1) * row_sum;
+    }
+    const double count  = (double)(w * h);
+    const double mean   = (double)sum / count;
+    const double norm_x = w > 1 ? 3.0 / (count * ((double)w * w - 1.0)) : 0.0;
+    const double norm_y = h > 1 ? 3.0 / (count * ((double)h * h - 1.0)) : 0.0;
+    const double sx_d   = (double)sx * norm_x;
+    const double sy_d   = (double)sy * norm_y;
+    const double step_x = 2.0 * sx_d;
+    for (int y = 0; y < h; ++y) {
+        const uint16_t* row  = plane + (y0 + y) * stride + x0;
+        double*         dst  = d + y * w;
+        double          pred = mean + sy_d * (2 * y - h + 1) + sx_d * (1 - w);
+        for (int x = 0; x < w; ++x) {
+            dst[x] = (double)row[x] - pred;
+            pred += step_x;
+        }
+    }
+    *mean_out = mean;
+}
+
+static double block_low_var_d(const double* d, int w, int h) {
+    const int cw = w / 4, ch = h / 4;
+    if (cw < 2 || ch < 2) {
+        return 0.0;
+    }
+    double cell_sum = 0, cell_sq = 0;
+    for (int cy = 0; cy < ch; ++cy) {
+        for (int cx = 0; cx < cw; ++cx) {
+            double s = 0;
+            for (int dy = 0; dy < 4; ++dy) {
+                const double* row = d + (cy * 4 + dy) * w + cx * 4;
+                s += row[0] + row[1] + row[2] + row[3];
+            }
+            const double avg = s / 16.0;
+            cell_sum += avg;
+            cell_sq += avg * avg;
+        }
+    }
+    const int cn = cw * ch;
+    return AOMMAX(0.0, cell_sq / cn - (cell_sum / cn) * (cell_sum / cn));
+}
+
+static double block_hp_var_d(const double* d, int w, int h) {
+    const int hp_n = (w - 1) * (h - 1);
+    if (hp_n <= 0) {
+        return 0.0;
+    }
+    double hp_sum = 0, hp_sq = 0;
+    for (int y = 1; y < h; ++y) {
+        for (int x = 1; x < w; ++x) {
+            const int    p = y * w + x;
+            const double v = (d[p] - d[p - 1] - d[p - w] + d[p - w - 1]) * 0.5;
+            hp_sum += v;
+            hp_sq += v * v;
+        }
+    }
+    return AOMMAX(0.0, hp_sq / hp_n - (hp_sum / hp_n) * (hp_sum / hp_n));
+}
+
+static int check_grain_like_d(const double* d, int w, int h, int is_chroma, double s8_sq, FgaBlockMetrics* out) {
+    const int n  = w * h;
+    double    sq = 0, fourth = 0;
+    for (int i = 0; i < n; ++i) {
+        const double v2 = d[i] * d[i];
+        sq += v2;
+        fourth += v2 * v2;
+    }
+    const double var = sq / n;
+    if (var > (is_chroma ? 25.0 : 64.0) * s8_sq) {
         return 0;
     }
+    const double m4 = fourth / n;
+    if (m4 > (is_chroma ? 6.0 : 5.5) * var * var + 1.0 * s8_sq * var) {
+        return 0;
+    }
+
+    const double low_var = block_low_var_d(d, w, h);
+    if (low_var > (is_chroma ? 0.60 : 0.58) * var + 0.15 * s8_sq) {
+        return 0;
+    }
+
+    const double hp_var = block_hp_var_d(d, w, h);
+    if (var > 18.0 * hp_var + 0.25 * s8_sq) {
+        return 0;
+    }
+
+    double trace = 0.0, e1 = 0.0, e2 = 0.0;
+    if (!is_chroma && var > 0.09 * s8_sq && w >= 3 && h >= 3) {
+        double gxx = 0, gxy = 0, gyy = 0;
+        for (int y = 1; y < h - 1; ++y) {
+            for (int x = 1; x < w - 1; ++x) {
+                const int    p  = y * w + x;
+                const double gx = (d[p + 1] - d[p - 1]) * 0.5;
+                const double gy = (d[p + w] - d[p - w]) * 0.5;
+                gxx += gx * gx;
+                gxy += gx * gy;
+                gyy += gy * gy;
+            }
+        }
+        const int gn = (w - 2) * (h - 2);
+        gxx /= gn;
+        gxy /= gn;
+        gyy /= gn;
+        trace             = gxx + gyy;
+        const double disc = AOMMAX(0.0, (gxx - gyy) * (gxx - gyy) + 4.0 * gxy * gxy);
+        e1                = 0.5 * (trace + sqrt(disc));
+        e2                = AOMMAX(0.0, 0.5 * (trace - sqrt(disc)));
+        if (trace > 64.0 * s8_sq || (trace > 0.25 * s8_sq && e1 > 2.8 * e2)) {
+            return 0;
+        }
+    }
+
+    if (out) {
+        out->var     = var;
+        out->hp_var  = hp_var;
+        out->low_var = low_var;
+        out->m4      = m4;
+        out->trace   = trace;
+        out->e1      = e1;
+        out->e2      = e2;
+    }
+    return 1;
+}
+
+static int spatial_residual(SvtFgaContext* ctx, const SvtFgaFrame* source) {
+    double       d[32 * 32];
+    const double s8_sq = (double)(1 << (2 * (ctx->bit_depth - 8)));
     for (int c = 0; c < 3; ++c) {
-        const int                 sub = c > 0, size = 32 >> sub;
-        const int                 width = ctx->width >> sub, height = ctx->height >> sub;
-        const AomFlatBlockFinder* finder = c ? &chroma : &ctx->finder;
+        const int sub = c > 0, size = 32 >> sub;
+        const int width = ctx->width >> sub, height = ctx->height >> sub;
         for (int by = 0; by < ctx->blocks_h; ++by) {
             for (int bx = 0; bx < ctx->blocks_w; ++bx) {
                 const int i = by * ctx->blocks_w + bx;
                 if (!ctx->flat[i]) {
                     continue;
                 }
-                svt_aom_flat_block_finder_extract_block_c(finder,
-                                                          (const uint8_t*)source->plane[c],
-                                                          width,
-                                                          height,
-                                                          source->stride[c],
-                                                          bx * size,
-                                                          by * size,
-                                                          plane,
-                                                          block);
+                const int w = AOMMIN(size, width - bx * size), h = AOMMIN(size, height - by * size);
+                double    mean = 0;
+                detrend_u16_block(source->plane[c], source->stride[c], bx * size, by * size, w, h, d, &mean);
                 if (!c) {
-                    double variance = 0, third = 0, fourth = 0;
-                    for (int j = 0; j < size * size; ++j) {
-                        const double v = block[j];
-                        variance += v * v;
-                        third += v * v * v;
-                        fourth += v * v * v * v;
+                    const int n        = w * h;
+                    double    variance = 0, third = 0, fourth = 0;
+                    for (int j = 0; j < n; ++j) {
+                        const double v  = d[j];
+                        const double v2 = v * v;
+                        variance += v2;
+                        third += v2 * v;
+                        fourth += v2 * v2;
                     }
-                    variance /= size * size;
-                    third /= size * size;
-                    fourth /= size * size;
-                    // Reject edges and regular patterns in the spatial fallback.
-                    if (variance <= 1e-12 || fourth < 2.4 * variance * variance || fourth > 4.5 * variance * variance ||
-                        fabs(third) > 0.5 * pow(variance, 1.5)) {
+                    variance /= n;
+                    third /= n;
+                    fourth /= n;
+                    // Reject edges and regular patterns when spatial texture variance is significant.
+                    if (variance > 0.5 * s8_sq &&
+                        (fourth < 2.2 * variance * variance || fourth > 5.0 * variance * variance ||
+                         fabs(third) > 0.6 * pow(variance, 1.5))) {
                         ctx->flat[i] = 0;
                         continue;
                     }
                 }
-                for (int y = 0; y < AOMMIN(size, height - by * size); ++y) {
-                    for (int x = 0; x < AOMMIN(size, width - bx * size); ++x) {
-                        ctx->residual[c][(by * size + y) * width + bx * size + x] = (int16_t)lrint(
-                            block[y * size + x] * ((1 << ctx->bit_depth) - 1) * 4);
+                for (int y = 0; y < h; ++y) {
+                    for (int x = 0; x < w; ++x) {
+                        ctx->residual[c][(by * size + y) * width + bx * size + x] = (int16_t)lrint(d[y * w + x] * 4.0);
                     }
                 }
             }
         }
     }
-    svt_aom_flat_block_finder_free(&chroma);
     return 1;
 }
 
@@ -404,54 +811,82 @@ static int denoise_frame(SvtFgaContext* ctx, const SvtFgaFrame* source) {
     return svt_aom_wiener_denoise_2d(data, denoised, ctx->width, ctx->height, strides, sub, psd, 32, ctx->bit_depth, 1);
 }
 
-// Remove brightness drift before fitting the residual.
-static void detrend_residual(SvtFgaContext* ctx, const SvtFgaFrame* source, double scale) {
+// Remove brightness drift and reject blocks contaminated by non-grain structure.
+static void detrend_residual(SvtFgaContext* ctx, const SvtFgaFrame* source, double scale, int temporal) {
+    const double s8_sq = (double)(1 << (2 * (ctx->bit_depth - 8)));
+    double       d[32 * 32];
     for (int c = 0; c < 3; ++c) {
-        const int sub = c > 0, size = 32 >> sub;
-        const int width = ctx->width >> sub, height = ctx->height >> sub;
+        const int    sub = c > 0, size = 32 >> sub;
+        const int    width = ctx->width >> sub, height = ctx->height >> sub;
+        const double limit = c ? 2.5 : 1.6;
+        const double slack = c ? 0.25 : 0.125;
         for (int by = 0; by < ctx->blocks_h; ++by) {
             for (int bx = 0; bx < ctx->blocks_w; ++bx) {
-                if (!ctx->flat[by * ctx->blocks_w + bx]) {
+                const int i = by * ctx->blocks_w + bx;
+                if (!ctx->flat[i]) {
                     continue;
                 }
                 const int w = AOMMIN(size, width - bx * size), h = AOMMIN(size, height - by * size);
                 double    sum = 0, sx = 0, sy = 0, squares = 0;
-                double    raw_sum = 0, raw_x = 0, raw_y = 0, raw_squares = 0;
+                double    src_sum = 0, src_x = 0, src_y = 0, src_squares = 0;
+                double    ref_sum = 0, ref_x = 0, ref_y = 0, ref_squares = 0;
                 for (int y = 0; y < h; ++y) {
                     for (int x = 0; x < w; ++x) {
                         const double v   = ctx->residual[c][(by * size + y) * width + bx * size + x];
-                        const double raw = source->plane[c][(by * size + y) * source->stride[c] + bx * size + x];
-                        raw_sum += raw;
-                        raw_x += (2 * x - w + 1) * raw;
-                        raw_y += (2 * y - h + 1) * raw;
-                        raw_squares += raw * raw;
+                        const double wx  = 2 * x - w + 1;
+                        const double wy  = 2 * y - h + 1;
                         squares += v * v;
                         sum += v;
-                        sx += (2 * x - w + 1) * v;
-                        sy += (2 * y - h + 1) * v;
+                        sx += wx * v;
+                        sy += wy * v;
+                        if (temporal) {
+                            const double raw_src =
+                                source->plane[c][(by * size + y) * source->stride[c] + bx * size + x];
+                            const double raw_ref = raw_src - v;
+                            src_sum += raw_src;
+                            src_x += wx * raw_src;
+                            src_y += wy * raw_src;
+                            src_squares += raw_src * raw_src;
+                            ref_sum += raw_ref;
+                            ref_x += wx * raw_ref;
+                            ref_y += wy * raw_ref;
+                            ref_squares += raw_ref * raw_ref;
+                        }
                     }
                 }
-                const double count    = w * h;
-                const double norm_x   = w > 1 ? 3.0 / (count * (w * w - 1)) : 0;
-                const double norm_y   = h > 1 ? 3.0 / (count * (h * h - 1)) : 0;
-                const double variance = AOMMAX(0, squares - sum * sum / count - sx * sx * norm_x - sy * sy * norm_y);
-                const double raw_variance = AOMMAX(
-                    0, raw_squares - raw_sum * raw_sum / count - raw_x * raw_x * norm_x - raw_y * raw_y * norm_y);
-                if (!c && scale != 0.25 &&
-                    variance * scale * scale > 1.5 * raw_variance + 0.125 * count * (1 << (2 * (ctx->bit_depth - 8)))) {
-                    ctx->flat[by * ctx->blocks_w + bx] = 0;
-                    continue;
+                const double count    = (double)(w * h);
+                const double norm_x   = w > 1 ? 3.0 / (count * ((double)w * w - 1.0)) : 0.0;
+                const double norm_y   = h > 1 ? 3.0 / (count * ((double)h * h - 1.0)) : 0.0;
+                const double variance = AOMMAX(0.0, squares - sum * sum / count - sx * sx * norm_x - sy * sy * norm_y);
+                double       min_raw_var = 0.0;
+                if (temporal) {
+                    const double src_var = AOMMAX(
+                        0.0, src_squares - src_sum * src_sum / count - src_x * src_x * norm_x - src_y * src_y * norm_y);
+                    const double ref_var = AOMMAX(
+                        0.0, ref_squares - ref_sum * ref_sum / count - ref_x * ref_x * norm_x - ref_y * ref_y * norm_y);
+                    min_raw_var = AOMMIN(src_var, ref_var);
+                    if (variance * scale * scale > limit * min_raw_var + slack * count * s8_sq) {
+                        ctx->flat[i] = 0;
+                        continue;
+                    }
                 }
-                const double factor = variance > 0 ? sqrt(AOMMIN(1, 1.5 * raw_variance / (variance * scale * scale)))
-                                                   : 1;
-                const double mean   = sum / count;
+                const double factor      = (temporal && variance > 0.0)
+                         ? sqrt(AOMMIN(1.0, limit * min_raw_var / (variance * scale * scale)))
+                         : 1.0;
+                const double mean        = sum / count;
+                const double store_scale = temporal ? 4.0 : 1.0;
                 sx *= norm_x;
                 sy *= norm_y;
                 for (int y = 0; y < h; ++y) {
                     for (int x = 0; x < w; ++x) {
-                        int16_t* v = &ctx->residual[c][(by * size + y) * width + bx * size + x];
-                        *v         = (int16_t)lrint((*v - mean - sx * (2 * x - w + 1) - sy * (2 * y - h + 1)) * factor);
+                        int16_t*     v         = &ctx->residual[c][(by * size + y) * width + bx * size + x];
+                        const double detrended = (*v - mean - sx * (2 * x - w + 1) - sy * (2 * y - h + 1)) * factor;
+                        *v                     = (int16_t)lrint(detrended * store_scale);
+                        d[y * w + x]           = detrended * scale;
                     }
+                }
+                if (!check_grain_like_d(d, w, h, c > 0, s8_sq, NULL)) {
+                    ctx->flat[i] = 0;
                 }
             }
         }
@@ -484,6 +919,10 @@ static int valid_grain_spectrum(const SvtFgaContext* ctx, const int32_t* coeffs,
     }
     for (int y = 0; y < 32; ++y) {
         for (int x = 0; x < 32; ++x) {
+            // Do not flag the smooth DC low-pass lobe; blobbing/decay are bounded by impulse correlation limits.
+            if ((x <= 1 || x >= 31) && (y <= 1 || y >= 31)) {
+                continue;
+            }
             double neighbours = 0;
             for (int dy = -2; dy <= 2; dy += 2) {
                 for (int dx = -2; dx <= 2; dx += 2) {
@@ -596,107 +1035,341 @@ static int constrain_grain(SvtFgaContext* ctx, AomFilmGrain* grain) {
     }
 }
 
-static double block_highpass_variance(const SvtFgaContext* ctx, const SvtFgaFrame* source, int c, int bx, int by) {
-    const int size = 32 >> (c > 0), width = ctx->width >> (c > 0), height = ctx->height >> (c > 0);
-    const int w = AOMMIN(size, width - bx * size), h = AOMMIN(size, height - by * size);
-    double    sum = 0, squares = 0;
-    for (int y = 1; y < h; ++y) {
-        for (int x = 1; x < w; ++x) {
-            const int    p = (by * size + y) * source->stride[c] + bx * size + x;
-            const double v = (source->plane[c][p] - source->plane[c][p - 1] - source->plane[c][p - source->stride[c]] +
-                              source->plane[c][p - source->stride[c] - 1]) /
-                2.0;
-            sum += v;
-            squares += v * v;
-        }
-    }
-    const int n = (w - 1) * (h - 1);
-    return n ? AOMMAX(0, squares / n - (sum / n) * (sum / n)) : 0;
-}
-
-static int select_blocks(SvtFgaContext* ctx, const SvtFgaFrame* source, SvtFgaStats* stats) {
-    const int blocks = ctx->blocks_w * ctx->blocks_h;
-    svt_aom_flat_block_finder_run(
-        &ctx->finder, (const uint8_t*)source->plane[0], ctx->width, ctx->height, source->stride[0], ctx->flat);
-    for (int i = 0; i < blocks; ++i) {
-        stats->flat_blocks += ctx->flat[i] != 0;
-    }
-    int count[16] = {0}, quota[16] = {0}, seen[16] = {0};
-    for (int i = 0; i < blocks; ++i) {
-        if (!ctx->flat[i]) {
-            continue;
-        }
-        const int x = (i % ctx->blocks_w) * 8, y = (i / ctx->blocks_w) * 8;
-        const int w = AOMMIN(8, ctx->coarse_w - x), h = AOMMIN(8, ctx->coarse_h - y);
-        double    sum = 0, squares = 0, sx = 0, sy = 0;
-        for (int dy = 0; dy < h; ++dy) {
-            for (int dx = 0; dx < w; ++dx) {
-                const double v = ctx->coarse[0][(y + dy) * ctx->coarse_w + x + dx];
+static int chroma_block_ok(const uint16_t* plane, int stride, int x0, int y0, int cw, int ch, double s8_sq,
+                           double* dc) {
+    const int cn = cw * ch;
+    if (cw == 16 && ch == 16) {
+        int64_t sum = 0, sq = 0;
+        for (int y = 0; y < ch; ++y) {
+            const uint16_t* row = plane + (y0 + y) * stride + x0;
+            for (int x = 0; x < cw; ++x) {
+                const int64_t v = row[x];
                 sum += v;
-                squares += v * v;
-                sx += (2 * dx - w + 1) * v;
-                sy += (2 * dy - h + 1) * v;
+                sq += v * v;
             }
         }
-        const int    n    = w * h;
-        const double nx   = w > 1 ? 3.0 / (n * (w * w - 1)) : 0;
-        const double ny   = h > 1 ? 3.0 / (n * (h * h - 1)) : 0;
-        const double low  = AOMMAX(0, squares / n - (sum / n) * (sum / n) - (sx * sx * nx + sy * sy * ny) / n);
-        const double high = block_highpass_variance(ctx, source, 0, i % ctx->blocks_w, i / ctx->blocks_w);
-        ctx->variance[i]  = low / AOMMAX(high, 0.125 * (1 << (2 * (ctx->bit_depth - 8))));
-        ctx->luma_bin[i]  = (int)(sum / (w * h)) >> (ctx->bit_depth - 4);
-        ++count[ctx->luma_bin[i]];
+        const double raw_mean = (double)sum / cn;
+        const double raw_var  = AOMMAX(0.0, (double)sq / cn - raw_mean * raw_mean);
+        if (raw_var <= 0.25 * s8_sq) {
+            return 1;
+        }
     }
-    const int limit     = AOMMIN(FGA_MAX_BLOCKS, stats->flat_blocks);
-    int       remaining = limit, available = stats->flat_blocks;
-    for (int bin = 0; bin < 16; ++bin) {
-        quota[bin] = AOMMIN(8, count[bin]);
-        remaining -= quota[bin];
-        available -= quota[bin];
+    double dummy_mean = 0;
+    detrend_u16_block(plane, stride, x0, y0, cw, ch, dc, &dummy_mean);
+    double sq = 0;
+    for (int j = 0; j < cn; ++j) {
+        sq += dc[j] * dc[j];
     }
-    for (int bin = 0; bin < 16; ++bin) {
-        const int extra = available ? remaining * (count[bin] - quota[bin]) / available : 0;
-        available -= count[bin] - quota[bin];
-        quota[bin] += extra;
-        remaining -= extra;
+    const double var = sq / cn;
+    if (var > 25.0 * s8_sq) {
+        return 0;
     }
+    if (cw == 16 && ch == 16 && var <= 0.25 * s8_sq) {
+        return 1;
+    }
+    const double low_var = block_low_var_d(dc, cw, ch);
+    if (low_var > 0.65 * var + 0.25 * s8_sq) {
+        return 0;
+    }
+    const double hp_var = block_hp_var_d(dc, cw, ch);
+    if (var > 20.0 * hp_var + 0.50 * s8_sq) {
+        return 0;
+    }
+    return 1;
+}
+
+static int select_blocks(SvtFgaContext* ctx, const SvtFgaFrame* source, SvtFgaStats* stats, int has_temporal) {
+    const int      blocks  = ctx->blocks_w * ctx->blocks_h;
+    const double   s8      = (double)(1 << (ctx->bit_depth - 8));
+    const double   s8_sq   = s8 * s8;
+    const uint16_t dark_hi = (uint16_t)(22 * (1 << (ctx->bit_depth - 8)));
+    double         d[32 * 32], dc[16 * 16];
+    memset(ctx->flat, 0, (size_t)blocks);
+
+    // Mark dead near-black blocks (2) vs active candidates (1) vs edge slivers (0).
+    for (int by = 0; by < ctx->blocks_h; ++by) {
+        for (int bx = 0; bx < ctx->blocks_w; ++bx) {
+            const int i = by * ctx->blocks_w + bx;
+            const int w = AOMMIN(32, ctx->width - bx * 32), h = AOMMIN(32, ctx->height - by * 32);
+            if (w < 16 || h < 16) {
+                continue;
+            }
+            const int cx0 = bx * 8, cy0 = by * 8;
+            const int cw = AOMMIN(8, ctx->coarse_w - cx0), ch = AOMMIN(8, ctx->coarse_h - cy0);
+            int       bright = 0;
+            for (int cy = 0; cy < ch && !bright; ++cy) {
+                const uint16_t* crow = ctx->coarse[0] + (cy0 + cy) * ctx->coarse_w + cx0;
+                for (int cx = 0; cx < cw; ++cx) {
+                    if (crow[cx] > dark_hi) {
+                        bright = 1;
+                        break;
+                    }
+                }
+            }
+            if (bright) {
+                ctx->flat[i] = 1;
+                continue;
+            }
+            int64_t sum = 0, sq = 0;
+            for (int y = 0; y < h; ++y) {
+                const uint16_t* row = source->plane[0] + (by * 32 + y) * source->stride[0] + bx * 32;
+                for (int x = 0; x < w; ++x) {
+                    const int64_t v = row[x];
+                    sum += v;
+                    sq += v * v;
+                }
+            }
+            const int    n    = w * h;
+            const double mean = (double)sum / n;
+            const double var  = AOMMAX(0.0, (double)sq / n - mean * mean);
+            ctx->flat[i]      = (mean <= 20.0 * s8 && var < 0.02 * s8_sq) ? 2 : 1;
+        }
+    }
+
+    // Trim contiguous dead letterbox and pillarbox margins.
+    int y_lo = 0, y_hi = ctx->blocks_h, x_lo = 0, x_hi = ctx->blocks_w;
+    while (y_lo < y_hi) {
+        int non_sliver = 0, all_dead = 1;
+        for (int bx = 0; bx < ctx->blocks_w; ++bx) {
+            const uint8_t v = ctx->flat[y_lo * ctx->blocks_w + bx];
+            if (v) {
+                ++non_sliver;
+                all_dead &= (v == 2);
+            }
+        }
+        if (non_sliver && all_dead) {
+            ++y_lo;
+        } else {
+            break;
+        }
+    }
+    while (y_hi > y_lo) {
+        int non_sliver = 0, all_dead = 1;
+        for (int bx = 0; bx < ctx->blocks_w; ++bx) {
+            const uint8_t v = ctx->flat[(y_hi - 1) * ctx->blocks_w + bx];
+            if (v) {
+                ++non_sliver;
+                all_dead &= (v == 2);
+            }
+        }
+        if (non_sliver && all_dead) {
+            --y_hi;
+        } else {
+            break;
+        }
+    }
+    while (x_lo < x_hi) {
+        int non_sliver = 0, all_dead = 1;
+        for (int by = y_lo; by < y_hi; ++by) {
+            const uint8_t v = ctx->flat[by * ctx->blocks_w + x_lo];
+            if (v) {
+                ++non_sliver;
+                all_dead &= (v == 2);
+            }
+        }
+        if (non_sliver && all_dead) {
+            ++x_lo;
+        } else {
+            break;
+        }
+    }
+    while (x_hi > x_lo) {
+        int non_sliver = 0, all_dead = 1;
+        for (int by = y_lo; by < y_hi; ++by) {
+            const uint8_t v = ctx->flat[by * ctx->blocks_w + x_hi - 1];
+            if (v) {
+                ++non_sliver;
+                all_dead &= (v == 2);
+            }
+        }
+        if (non_sliver && all_dead) {
+            --x_hi;
+        } else {
+            break;
+        }
+    }
+    if (y_lo >= y_hi || x_lo >= x_hi) {
+        memset(ctx->flat, 0, (size_t)blocks);
+        return 0;
+    }
+
+    int active_blocks = 0, dead_white = 0;
+    for (int by = 0; by < ctx->blocks_h; ++by) {
+        for (int bx = 0; bx < ctx->blocks_w; ++bx) {
+            const int i = by * ctx->blocks_w + bx;
+            if (by < y_lo || by >= y_hi || bx < x_lo || bx >= x_hi || ctx->flat[i] != 1) {
+                ctx->flat[i] = 0;
+                continue;
+            }
+            ++active_blocks;
+            ctx->flat[i]      = 0;
+            const int       w = AOMMIN(32, ctx->width - bx * 32), h = AOMMIN(32, ctx->height - by * 32);
+            FgaBlockMetrics metrics;
+            detrend_u16_block(source->plane[0], source->stride[0], bx * 32, by * 32, w, h, d, &metrics.mean);
+            double raw_sq = 0;
+            for (int j = 0; j < w * h; ++j) {
+                raw_sq += d[j] * d[j];
+            }
+            const double raw_var = raw_sq / (w * h);
+            if (metrics.mean >= 234.0 * s8 && raw_var < 0.02 * s8_sq) {
+                ++dead_white;
+                continue;
+            }
+            int bin       = (int)metrics.mean >> (ctx->bit_depth - 4);
+            bin           = AOMMIN(15, AOMMAX(0, bin));
+            int tier1     = check_grain_like_d(d, w, h, 0, s8_sq, &metrics);
+            int chroma_ok = 1;
+            if (tier1) {
+                for (int c = 1; c < 3 && chroma_ok; ++c) {
+                    const int cw = AOMMIN(16, (ctx->width >> 1) - bx * 16);
+                    const int ch = AOMMIN(16, (ctx->height >> 1) - by * 16);
+                    chroma_ok    = chroma_block_ok(
+                        source->plane[c], source->stride[c], bx * 16, by * 16, cw, ch, s8_sq, dc);
+                }
+            }
+            if (tier1 && chroma_ok) {
+                ctx->flat[i]     = 1;
+                ctx->variance[i] = metrics.low_var / AOMMAX(metrics.hp_var, 0.125 * s8_sq);
+                ctx->luma_bin[i] = (uint8_t)bin;
+                ++stats->flat_blocks;
+            } else if (has_temporal && bin >= 2 && raw_var <= 256.0 * s8_sq) {
+                // Allow moderate non-black static texture into temporal differencing, which cancels stationary detail.
+                ctx->flat[i]     = 2;
+                ctx->luma_bin[i] = (uint8_t)bin;
+                ++stats->flat_blocks;
+            }
+        }
+    }
+    if (active_blocks > 0 && dead_white * 2 > active_blocks) {
+        memset(ctx->flat, 0, (size_t)blocks);
+        stats->flat_blocks = 0;
+        return 0;
+    }
+
     double threshold[16];
-    int    eligible[16] = {0};
     for (int bin = 0; bin < 16; ++bin) {
         int n = 0;
         for (int i = 0; i < blocks; ++i) {
-            if (ctx->flat[i] && ctx->luma_bin[i] == bin) {
+            if (ctx->flat[i] == 1 && ctx->luma_bin[i] == bin) {
                 ctx->scratch[n++] = ctx->variance[i];
             }
         }
-        threshold[bin] = n >= 8 ? outlier_threshold(ctx->scratch, n) : HUGE_VAL;
-    }
-    for (int i = 0; i < blocks; ++i) {
-        if (ctx->flat[i]) {
-            const int bin = ctx->luma_bin[i];
-            if (ctx->variance[i] > threshold[bin]) {
-                ctx->flat[i] = 0;
-            } else {
-                ++eligible[bin];
-            }
+        if (n >= 8) {
+            const double out_thr = outlier_threshold(ctx->scratch, n);
+            threshold[bin]       = AOMMAX(out_thr, 1.0);
+        } else {
+            threshold[bin] = HUGE_VAL;
         }
     }
+    int eligible_t1[16] = {0}, eligible_t2[16] = {0}, eligible[16] = {0};
     for (int i = 0; i < blocks; ++i) {
-        if (!ctx->flat[i]) {
+        const uint8_t f = ctx->flat[i];
+        if (!f) {
             continue;
         }
         const int bin = ctx->luma_bin[i];
-        ctx->flat[i]  = (seen[bin] + 1) * quota[bin] / eligible[bin] > seen[bin] * quota[bin] / eligible[bin];
-        ++seen[bin];
+        if (f == 1) {
+            if (ctx->variance[i] > threshold[bin]) {
+                ctx->flat[i] = 0;
+            } else {
+                ++eligible_t1[bin];
+            }
+        } else {
+            ++eligible_t2[bin];
+        }
     }
-    return limit;
+    int nondark_t1 = 0;
+    for (int bin = 2; bin < 16; ++bin) {
+        nondark_t1 += eligible_t1[bin];
+    }
+    // Only fall back to Tier-2 textured blocks when clean non-dark flat blocks are scarce.
+    if (nondark_t1 >= 96) {
+        memset(eligible_t2, 0, sizeof(eligible_t2));
+        for (int i = 0; i < blocks; ++i) {
+            if (ctx->flat[i] == 2) {
+                ctx->flat[i] = 0;
+            }
+        }
+    }
+    for (int bin = 0; bin < 16; ++bin) {
+        eligible[bin] = eligible_t1[bin] + eligible_t2[bin];
+    }
+
+    // Balance quota across active luminance bins so dense dark backgrounds cannot starve brighter regions.
+    int populated_sig = 0, populated_any = 0, total_eligible = 0;
+    for (int bin = 0; bin < 16; ++bin) {
+        if (eligible[bin] >= 4) {
+            ++populated_sig;
+        }
+        if (eligible[bin] > 0) {
+            ++populated_any;
+            total_eligible += eligible[bin];
+        }
+    }
+    if (populated_any == 0) {
+        return 0;
+    }
+    const int denom     = populated_sig > 0 ? populated_sig : populated_any;
+    const int bin_cap   = AOMMAX(16, (FGA_MAX_BLOCKS + denom - 1) / denom);
+    int       quota[16] = {0};
+    int       remaining = AOMMIN(FGA_MAX_BLOCKS, total_eligible);
+    while (remaining > 0) {
+        int active = 0;
+        for (int bin = 0; bin < 16; ++bin) {
+            if (quota[bin] < AOMMIN(eligible[bin], bin_cap)) {
+                ++active;
+            }
+        }
+        if (!active) {
+            break;
+        }
+        const int step = AOMMAX(1, remaining / active);
+        for (int bin = 0; bin < 16 && remaining > 0; ++bin) {
+            const int cap_i = AOMMIN(eligible[bin], bin_cap);
+            if (quota[bin] < cap_i) {
+                const int add = AOMMIN(step, AOMMIN(cap_i - quota[bin], remaining));
+                quota[bin] += add;
+                remaining -= add;
+            }
+        }
+    }
+
+    int take_t1[16] = {0}, take_t2[16] = {0};
+    int seen_t1[16] = {0}, seen_t2[16] = {0};
+    for (int bin = 0; bin < 16; ++bin) {
+        take_t1[bin] = AOMMIN(quota[bin], eligible_t1[bin]);
+        take_t2[bin] = AOMMIN(quota[bin] - take_t1[bin], eligible_t2[bin]);
+    }
+    int selected = 0;
+    for (int i = 0; i < blocks; ++i) {
+        const uint8_t f = ctx->flat[i];
+        if (!f) {
+            continue;
+        }
+        const int bin  = ctx->luma_bin[i];
+        int       keep = 0;
+        if (f == 1) {
+            keep = (seen_t1[bin] + 1) * take_t1[bin] / eligible_t1[bin] >
+                seen_t1[bin] * take_t1[bin] / eligible_t1[bin];
+            ++seen_t1[bin];
+        } else {
+            if (take_t2[bin] > 0) {
+                keep = (seen_t2[bin] + 1) * take_t2[bin] / eligible_t2[bin] >
+                    seen_t2[bin] * take_t2[bin] / eligible_t2[bin];
+            }
+            ++seen_t2[bin];
+        }
+        ctx->flat[i] = (uint8_t)keep;
+        selected += keep;
+    }
+    return selected;
 }
 
 static int analyze(SvtFgaContext* ctx, const SvtFgaFrame* source, const SvtFgaFrame* previous, const SvtFgaFrame* next,
-                   AomFilmGrain* grain, SvtFgaStats* stats) {
+                   AomFilmGrain* grain, SvtFgaStats* stats, int* deferred) {
     const SvtFgaFrame* refs[2] = {previous, next};
     memset(stats, 0, sizeof(*stats));
-    downsample(source, ctx->coarse[0], ctx->coarse_w);
+    *deferred = 0;
     for (int i = 0; i < 2; ++i) {
         if (!refs[i]) {
             continue;
@@ -704,23 +1377,22 @@ static int analyze(SvtFgaContext* ctx, const SvtFgaFrame* source, const SvtFgaFr
         if (!valid_frame(ctx, refs[i], 0)) {
             return 0;
         }
-        downsample(refs[i], ctx->coarse[i + 1], ctx->coarse_w);
-        if (histogram_distance(ctx, i) > 0.5) {
-            if (i == 0) {
-                stats->scene_cut = 1;
+        if (i == 1) {
+            downsample(refs[1], ctx->coarse[2], ctx->coarse_w);
+            if (is_scene_cut(ctx, 1)) {
+                refs[1] = NULL;
             }
-            refs[i] = NULL;
         }
     }
     if (stats->scene_cut && !reset_model(ctx)) {
         return 0;
     }
-    const int blocks = ctx->blocks_w * ctx->blocks_h;
-    const int limit  = select_blocks(ctx, source, stats);
+    int had_refs = 0, equal_refs = 0;
     for (int i = 0; i < 2; ++i) {
         if (!refs[i]) {
             continue;
         }
+        ++had_refs;
         int equal = 1;
         for (int y = 0; y < ctx->height && equal; ++y) {
             equal = !memcmp(source->plane[0] + y * source->stride[0],
@@ -729,7 +1401,22 @@ static int analyze(SvtFgaContext* ctx, const SvtFgaFrame* source, const SvtFgaFr
         }
         if (equal) {
             refs[i] = NULL;
+            ++equal_refs;
         }
+    }
+    if (had_refs > 0 && !refs[0] && !refs[1] && equal_refs == had_refs) {
+        const uint16_t seed = grain->random_seed;
+        *grain              = ctx->last_grain;
+        grain->random_seed  = seed;
+        grain->bit_depth    = ctx->bit_depth;
+        *deferred           = 1;
+        return 1;
+    }
+    const int blocks     = ctx->blocks_w * ctx->blocks_h;
+    const int min_blocks = AOMMIN(8, AOMMAX(2, blocks / 64));
+    const int limit      = select_blocks(ctx, source, stats, refs[0] != NULL || refs[1] != NULL);
+    if (limit < min_blocks) {
+        goto no_estimate;
     }
     double sad[2] = {0};
     for (int i = 0; i < 2; ++i) {
@@ -748,10 +1435,7 @@ static int analyze(SvtFgaContext* ctx, const SvtFgaFrame* source, const SvtFgaFr
     }
     const int neighbours = (refs[0] != NULL) + (refs[1] != NULL);
     stats->neighbours    = neighbours;
-    if (limit <= 1) {
-        goto no_estimate;
-    }
-    double scale = 1.0 / sqrt(2.0);
+    double scale         = 1.0 / sqrt(2.0);
     if (!neighbours) {
         if (!spatial_residual(ctx, source)) {
             return 0;
@@ -780,7 +1464,10 @@ static int analyze(SvtFgaContext* ctx, const SvtFgaFrame* source, const SvtFgaFr
             }
         }
     }
-    detrend_residual(ctx, source, scale);
+    detrend_residual(ctx, source, scale, neighbours != 0);
+    if (neighbours) {
+        scale *= 0.25;
+    }
     double total_variance = 0;
     for (int i = 0; i < blocks; ++i) {
         if (!ctx->flat[i]) {
@@ -826,7 +1513,8 @@ static int analyze(SvtFgaContext* ctx, const SvtFgaFrame* source, const SvtFgaFr
         }
     }
     if (samples >= 16) {
-        const double threshold = outlier_threshold(ctx->scratch, samples);
+        const double raw_thr   = outlier_threshold(ctx->scratch, samples);
+        const double threshold = AOMMAX(raw_thr, 2.0);
         for (int i = 0; i < samples; ++i) {
             if (shape[i] > threshold) {
                 ctx->flat[selected[i]] = 0;
@@ -844,7 +1532,7 @@ static int analyze(SvtFgaContext* ctx, const SvtFgaFrame* source, const SvtFgaFr
                 ctx->scratch[count++] = ctx->variance[i];
             }
         }
-        if (count < 8) {
+        if (count < 6) {
             continue;
         }
         const double threshold = outlier_threshold(ctx->scratch, count) + 0.125 * (1 << (2 * (ctx->bit_depth - 8)));
@@ -861,7 +1549,10 @@ static int analyze(SvtFgaContext* ctx, const SvtFgaFrame* source, const SvtFgaFr
         ++stats->used_blocks;
         total_variance += ctx->variance[i];
     }
-    total_variance /= AOMMAX(1, stats->used_blocks);
+    if (stats->used_blocks < min_blocks) {
+        goto no_estimate;
+    }
+    total_variance /= stats->used_blocks;
     stats->noise_std = sqrt(total_variance) / (1 << (ctx->bit_depth - 8));
     if (total_variance < 1e-8) {
         if (!reset_model(ctx)) {
@@ -869,13 +1560,22 @@ static int analyze(SvtFgaContext* ctx, const SvtFgaFrame* source, const SvtFgaFr
         }
         goto no_estimate;
     }
+    const double s8_sq = (double)(1 << (2 * (ctx->bit_depth - 8)));
     if (stats->used_blocks >= 64 && ctx->last_variance > 0 &&
         (total_variance > 4 * ctx->last_variance || ctx->last_variance > 4 * total_variance)) {
-        if (!reset_model(ctx)) {
-            return 0;
+        if (!ctx->have_previous || coarse_correlation(ctx, 0) < 0.70 || ctx->variance_jump_pending ||
+            (ctx->last_variance < 0.05 * s8_sq && total_variance > 4 * ctx->last_variance)) {
+            if (!reset_model(ctx)) {
+                return 0;
+            }
+            ctx->last_variance = total_variance;
+        } else {
+            ctx->variance_jump_pending = 1;
         }
+    } else {
+        ctx->variance_jump_pending = 0;
+        ctx->last_variance         = total_variance;
     }
-    ctx->last_variance = total_variance;
     for (int c = 0; c < 3; ++c) {
         ctx->noise_std[c] = sqrt(channel_variance(ctx, c, scale)) / (1 << (ctx->bit_depth - 8));
     }
@@ -895,7 +1595,7 @@ static int analyze(SvtFgaContext* ctx, const SvtFgaFrame* source, const SvtFgaFr
         }
         scale = 1.0;
     }
-    if (stats->used_blocks > 1) {
+    {
         const uint8_t* data[3] = {
             (const uint8_t*)source->plane[0], (const uint8_t*)source->plane[1], (const uint8_t*)source->plane[2]};
         const int16_t* residual[3] = {ctx->residual[0], ctx->residual[1], ctx->residual[2]};
@@ -904,13 +1604,30 @@ static int analyze(SvtFgaContext* ctx, const SvtFgaFrame* source, const SvtFgaFr
                 &ctx->model, data, residual, ctx->width, ctx->height, strides, ctx->flat, FGA_BLOCK_SIZE, scale, 0.5) ==
                 AOM_NOISE_STATUS_OK &&
             constrain_grain(ctx, grain)) {
-            grain->bit_depth = ctx->bit_depth;
-            ctx->last_grain  = *grain;
-            ctx->failures    = 0;
+            int peak = 0;
+            for (int i = 0; i < grain->num_y_points; ++i) {
+                peak = AOMMAX(peak, grain->scaling_points_y[i][1]);
+            }
+            for (int i = 0; i < grain->num_cb_points; ++i) {
+                peak = AOMMAX(peak, grain->scaling_points_cb[i][1]);
+            }
+            for (int i = 0; i < grain->num_cr_points; ++i) {
+                peak = AOMMAX(peak, grain->scaling_points_cr[i][1]);
+            }
+            if (peak == 0) {
+                grain->apply_grain = 0;
+            }
+            grain->bit_depth       = ctx->bit_depth;
+            ctx->last_grain        = *grain;
+            ctx->failures          = 0;
+            ctx->awaiting_estimate = 0;
             return 1;
         }
     }
 no_estimate:
+    if (ctx->last_variance == 0) {
+        ctx->awaiting_estimate = 1;
+    }
     ctx->failures += FGA_INTERVAL;
     if (ctx->failures >= FGA_HOLD_FRAMES) {
         memset(&ctx->last_grain, 0, sizeof(ctx->last_grain));
@@ -942,14 +1659,24 @@ static int valid_picture(const SvtFgaContext* ctx, const EbPictureBufferDesc* pi
 static void read_picture(const SvtFgaContext* ctx, const EbPictureBufferDesc* pic, uint16_t* planes[3]) {
     for (int c = 0; c < 3; ++c) {
         const int width = ctx->width >> (c > 0), height = ctx->height >> (c > 0);
-        for (int y = 0; y < height; ++y) {
-            for (int x = 0; x < width; ++x) {
-                int value = pic->buffer[c][y * pic->stride[c] + x];
-                if (ctx->bit_depth > 8) {
-                    value = (value << 2) |
-                        ((pic->buffer_bit_inc[c][y * (pic->stride_bit_inc[c] >> 2) + x / 4] >> (6 - 2 * (x & 3))) & 3);
+        const int stride = pic->stride[c];
+        if (ctx->bit_depth == 8) {
+            for (int y = 0; y < height; ++y) {
+                const uint8_t* src = pic->buffer[c] + y * stride;
+                uint16_t*      dst = planes[c] + y * width;
+                for (int x = 0; x < width; ++x) {
+                    dst[x] = src[x];
                 }
-                planes[c][y * width + x] = value;
+            }
+        } else {
+            const int inc_stride = pic->stride_bit_inc[c] >> 2;
+            for (int y = 0; y < height; ++y) {
+                const uint8_t* src     = pic->buffer[c] + y * stride;
+                const uint8_t* inc_row = pic->buffer_bit_inc[c] + y * inc_stride;
+                uint16_t*      dst     = planes[c] + y * width;
+                for (int x = 0; x < width; ++x) {
+                    dst[x] = (uint16_t)((src[x] << 2) | ((inc_row[x >> 2] >> (6 - 2 * (x & 3))) & 3));
+                }
             }
         }
     }
@@ -1013,62 +1740,97 @@ int svt_aom_fga_run(SvtFgaContext* ctx, EbPictureBufferDesc* source, const EbPic
     if (!ctx || !source || !grain || !valid_picture(ctx, source) || (next && !valid_picture(ctx, next))) {
         return 0;
     }
-    const uint16_t seed     = grain->random_seed;
-    SvtFgaFrame    input    = {{ctx->input[0], ctx->input[1], ctx->input[2]},
-                               {ctx->width, ctx->width / 2, ctx->width / 2},
-                               ctx->width,
-                               ctx->height,
-                               ctx->bit_depth};
-    SvtFgaFrame    previous = {{ctx->previous[0], ctx->previous[1], ctx->previous[2]},
-                               {ctx->width, ctx->width / 2, ctx->width / 2},
-                               ctx->width,
-                               ctx->height,
-                               ctx->bit_depth};
-    SvtFgaFrame    future   = {{ctx->future[0], ctx->future[1], ctx->future[2]},
-                               {ctx->width, ctx->width / 2, ctx->width / 2},
-                               ctx->width,
-                               ctx->height,
-                               ctx->bit_depth};
-    read_picture(ctx, source, ctx->input);
-    downsample(&input, ctx->coarse[0], ctx->coarse_w);
+    const uint16_t seed = grain->random_seed;
     if (ctx->have_previous) {
-        downsample(&previous, ctx->coarse[1], ctx->coarse_w);
-        scene_cut |= histogram_distance(ctx, 0) > 0.5;
+        uint16_t* tmp  = ctx->coarse[1];
+        ctx->coarse[1] = ctx->coarse[0];
+        ctx->coarse[0] = tmp;
+    }
+    downsample_picture(ctx, source, ctx->coarse[0]);
+    if (ctx->have_previous) {
+        scene_cut |= is_scene_cut(ctx, 0);
     }
     if (scene_cut) {
         if (!reset_model(ctx)) {
             return 0;
         }
-        ctx->have_previous  = 0;
+        ctx->have_previous   = 0;
+        ctx->have_prev_frame = 0;
+        ctx->until_analysis  = 0;
+    }
+    if (ctx->awaiting_estimate && ctx->until_analysis > 0 && ctx->have_previous && histogram_distance(ctx, 0) > 0.15) {
         ctx->until_analysis = 0;
     }
     ctx->denoise        = denoise;
     ctx->denoised_ready = 0;
+    int         input_loaded = 0;
+    SvtFgaFrame input        = {{ctx->input[0], ctx->input[1], ctx->input[2]},
+                                {ctx->width, ctx->width / 2, ctx->width / 2},
+                                ctx->width,
+                                ctx->height,
+                                ctx->bit_depth};
     if (!ctx->until_analysis) {
+        SvtFgaFrame previous = {{ctx->previous[0], ctx->previous[1], ctx->previous[2]},
+                                {ctx->width, ctx->width / 2, ctx->width / 2},
+                                ctx->width,
+                                ctx->height,
+                                ctx->bit_depth};
+        SvtFgaFrame future   = {{ctx->future[0], ctx->future[1], ctx->future[2]},
+                                {ctx->width, ctx->width / 2, ctx->width / 2},
+                                ctx->width,
+                                ctx->height,
+                                ctx->bit_depth};
         SvtFgaStats stats;
+        int         deferred = 0;
+        read_picture(ctx, source, ctx->input);
+        input_loaded = 1;
         if (next) {
             read_picture(ctx, next, ctx->future);
         }
-        if (!analyze(ctx, &input, ctx->have_previous ? &previous : NULL, next ? &future : NULL, grain, &stats)) {
+        if (!analyze(ctx,
+                     &input,
+                     ctx->have_prev_frame ? &previous : NULL,
+                     next ? &future : NULL,
+                     grain,
+                     &stats,
+                     &deferred)) {
             return 0;
         }
-        ctx->until_analysis = FGA_INTERVAL;
+        ctx->until_analysis = deferred ? 1 : FGA_INTERVAL;
     } else {
         *grain = ctx->last_grain;
     }
     --ctx->until_analysis;
-    for (int c = 0; c < 3; ++c) {
-        memcpy(ctx->previous[c],
-               ctx->input[c],
-               (size_t)(ctx->width >> (c > 0)) * (ctx->height >> (c > 0)) * sizeof(uint16_t));
-    }
-    ctx->have_previous = 1;
     grain->random_seed = seed;
     grain->bit_depth   = ctx->bit_depth;
-    if (denoise && grain->apply_grain) {
-        if (!ctx->denoised_ready && !denoise_frame(ctx, &input)) {
+    if (denoise && grain->apply_grain && !ctx->denoised_ready) {
+        if (!input_loaded) {
+            read_picture(ctx, source, ctx->input);
+            for (int c = 0; c < 3; ++c) {
+                input.plane[c] = ctx->input[c];
+            }
+            input_loaded = 1;
+        }
+        if (!denoise_frame(ctx, &input)) {
             return 0;
         }
+    }
+    if (ctx->until_analysis == 0) {
+        if (input_loaded) {
+            for (int c = 0; c < 3; ++c) {
+                uint16_t* tmp    = ctx->previous[c];
+                ctx->previous[c] = ctx->input[c];
+                ctx->input[c]    = tmp;
+            }
+        } else {
+            read_picture(ctx, source, ctx->previous);
+        }
+        ctx->have_prev_frame = 1;
+    } else {
+        ctx->have_prev_frame = 0;
+    }
+    ctx->have_previous = 1;
+    if (denoise && grain->apply_grain) {
         write_picture(ctx, source);
     }
     return 1;
