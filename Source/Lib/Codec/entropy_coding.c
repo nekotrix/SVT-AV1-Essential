@@ -3121,20 +3121,25 @@ static void write_film_grain_params(PictureParentControlSet* pcs, AomWriteBitBuf
     svt_aom_wb_write_literal(wb, pars->random_seed, 16);
 
     if (frm_hdr->frame_type == INTER_FRAME) {
-        EbReferenceObject* ref_obj_0 = (EbReferenceObject*)pcs->child_pcs->ref_pic_ptr_array[REF_LIST_0][0]->object_ptr;
-        int32_t            ref_idx   = 0;
-        pars->update_parameters      = 1;
+        int32_t ref_idx         = 0;
+        pars->update_parameters = 1;
 
         if (!pars->ignore_ref) {
-            if (svt_aom_film_grain_params_equal(&ref_obj_0->film_grain_params, pars)) {
+            EbObjectWrapper* ref_wrap_0 = pcs->child_pcs->ref_pic_ptr_array[REF_LIST_0][0];
+            const int32_t    last_idx   = get_ref_frame_map_idx(pcs, LAST_FRAME);
+            if (ref_wrap_0 && last_idx != INVALID_IDX &&
+                svt_aom_film_grain_params_equal(&((EbReferenceObject*)ref_wrap_0->object_ptr)->film_grain_params,
+                                                pars)) {
                 pars->update_parameters = 0;
-                ref_idx                 = get_ref_frame_map_idx(pcs, LAST_FRAME);
-            } else if (pcs->child_pcs->slice_type == B_SLICE) {
-                EbReferenceObject* ref_obj_1 =
-                    (EbReferenceObject*)pcs->child_pcs->ref_pic_ptr_array[REF_LIST_1][0]->object_ptr;
-                if (svt_aom_film_grain_params_equal(&ref_obj_1->film_grain_params, pars)) {
+                ref_idx                 = last_idx;
+            } else if (pcs->child_pcs->slice_type == B_SLICE && pcs->ref_list1_count > 0) {
+                EbObjectWrapper* ref_wrap_1 = pcs->child_pcs->ref_pic_ptr_array[REF_LIST_1][0];
+                const int32_t    bwd_idx    = get_ref_frame_map_idx(pcs, BWDREF_FRAME);
+                if (ref_wrap_1 && bwd_idx != INVALID_IDX &&
+                    svt_aom_film_grain_params_equal(&((EbReferenceObject*)ref_wrap_1->object_ptr)->film_grain_params,
+                                                    pars)) {
                     pars->update_parameters = 0;
-                    ref_idx = get_ref_frame_map_idx(pcs, ALTREF_FRAME); //todo: will it always be ALF_REF in L1?
+                    ref_idx                 = bwd_idx;
                 }
             }
         }
